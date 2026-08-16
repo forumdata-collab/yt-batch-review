@@ -1,8 +1,9 @@
-"""自製簡易 rate limiter，唔使裝額外包。用記憶體 dict，重啟清零（夠用）。"""
+"""自製簡易 rate limiter + 每月額度檢查。"""
 import time
 from collections import defaultdict, deque
 from typing import Optional, Tuple
-from config import RATE_LIMIT_PER_MIN, RATE_LIMIT_PER_HOUR, QUEUE_MAX_SIZE
+from config import RATE_LIMIT_PER_MIN, RATE_LIMIT_PER_HOUR, QUEUE_MAX_SIZE, MONTHLY_QUOTA
+from database import QuotaDB
 
 _minute_buckets: dict = defaultdict(lambda: deque())
 _hour_buckets: dict = defaultdict(lambda: deque())
@@ -27,6 +28,14 @@ def check_rate_limit(ip: str) -> Tuple[bool, str]:
     _hour_buckets[ip].append(now)
     if len(_hour_buckets[ip]) > RATE_LIMIT_PER_HOUR:
         return False, f"Rate limit: max {RATE_LIMIT_PER_HOUR} requests/hour"
+    return True, ""
+
+
+def check_quota(user_id: str) -> Tuple[bool, str]:
+    """檢查用戶本月額度 (30條/月, 每月1號重置)。"""
+    used = QuotaDB.get_monthly_count(user_id)
+    if used >= MONTHLY_QUOTA:
+        return False, f"Monthly quota exceeded ({used}/{MONTHLY_QUOTA}). Resets on 1st of next month."
     return True, ""
 
 

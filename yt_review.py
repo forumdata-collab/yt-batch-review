@@ -27,11 +27,11 @@ def yt_transcript(url, workdir):
     env = dict(os.environ, PATH=os.path.expanduser("~/.deno/bin") + ":" + os.environ.get("PATH", ""))
     out = os.path.join(workdir, "subs")
     cmd = ["yt-dlp", "--cookies", CK, "--remote-components", "ejs:github",
-           "--skip-download", "--write-auto-subs", "--sub-langs", "zh-HK,zh-CN,zh,en",
+           "--skip-download", "--write-subs", "--sub-langs", "zh-HK,zh-CN,zh-Hant,zh-TW,zh,en",
            "--sub-format", "srt", "--output", out, url]
     r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=180)
     srt = out + ".zh-HK.srt"
-    for ext in [".zh-HK.srt", ".zh-CN.srt", ".zh.srt", ".en.srt", ".zh-Hant.srt"]:
+    for ext in [".zh-HK.srt", ".zh-CN.srt", ".zh-Hant.srt", ".zh-TW.srt", ".zh.srt", ".en.srt"]:
         if os.path.exists(out + ext):
             return parse_srt(out + ext)
     return None  # 冇字幕 → 要 whisper
@@ -42,16 +42,61 @@ def parse_srt(path):
     segs = []
     for b in blocks:
         lines = [l for l in b.splitlines() if l.strip()]
-        if len(lines) < 2 or "-->" not in lines[0]:
+        if len(lines) < 2:
             continue
-        m = re.search(r"(\d+):(\d+):(\d+)[,.](\d+)", lines[0])
+        # YouTube SRT 有編號行 (1, 2...)，時間戳可能喺第 1 或第 2 行
+        tline = next((l for l in lines if "-->" in l), None)
+        if not tline:
+            continue
+        m = re.search(r"(\d+):(\d+):(\d+)[,.](?:\d+)", tline)
         if not m:
             continue
         t = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
-        segs.append({"start": t, "text": " ".join(lines[1:]).strip()})
+        text = " ".join(l for l in lines if l != tline and not l.isdigit()).strip()
+        segs.append({"start": t, "text": text})
     return segs
 
-# ---------- 2. whisper 轉錄 (冇字幕時) ----------
+# ---------- 2. 轉錄: Gemini ASR (免費, 秒級) → Whisper (fallback) ----------
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+
+def _transcribe_gemini(audio_path, language="zh"):
+    """Gemini 音訊轉錄（免費 tier）。失敗/冇 key 就 None 俾 caller 落 Whisper。"""
+    if not GEMINI_API_KEY:
+        return None
+    try:
+        from google import genai
+        client = genai.Client(api_key=GEMINI_API_KEY)
+        with open(audio_path, "rb") as f:
+            data = f.read()
+        resp = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=[
+                genai.types.Part.from_bytes(data=data, mime_type="audio/mp4"),
+                "請將呢段音訊完整轉錄成繁體中文文字，保留說話內容，無需標點整理。",
+            ],
+        )
+        text = (resp.text or "").strip()
+        if not text:
+            return None
+        # 按句切段做 timestamps（Gemini 冇返回時間戳，用均分近似）
+        total_ms = _audio_duration_ms(audio_path)
+        sentences = [s.strip() for s in text.replace("\n", " ").split("。") if s.strip()]
+        if not sentences:
+            return [{"start": 0, "text": text}]
+        step = total_ms / len(sentences)
+        return [{"start": int(i * step / 1000), "text": s + "。"} for i, s in enumerate(sentences)]
+    except Exception as e:
+        print(f"      ⚠️ Gemini 轉錄失敗 ({type(e).__name__}: {str(e)[:80]}), 落 Whisper")
+        return None
+
+def _audio_duration_ms(path):
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                              "-of", "csv=p=0", path], capture_output=True, text=True, timeout=30)
+        return int(float(out.stdout.strip()) * 1000)
+    except Exception:
+        return 0
+
 def transcribe_audio(url, workdir):
     env = dict(os.environ, PATH=os.path.expanduser("~/.deno/bin") + ":" + os.environ.get("PATH", ""))
     audio = os.path.join(workdir, "audio.m4a")
@@ -60,6 +105,11 @@ def transcribe_audio(url, workdir):
                        capture_output=True, text=True, env=env, timeout=300)
     if r.returncode != 0 or not os.path.exists(audio):
         sys.exit(f"audio download failed: {r.stderr[-200:]}")
+    # 1) 先試 Gemini ASR（免費、快）
+    segs = _transcribe_gemini(audio)
+    if segs:
+        return segs
+    # 2) Gemini 冇 → Whisper 本地
     from faster_whisper import WhisperModel
     model = WhisperModel("small", device="cpu", compute_type="int8")
     segs, _ = model.transcribe(audio, language="zh", vad_filter=True)

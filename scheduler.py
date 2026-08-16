@@ -48,9 +48,9 @@ async def check_all_subscriptions():
         videos = await _fetch_channel_videos(sub["channel_url"], sub["max_per_check"])
         added = 0
         for v in videos:
-            if JobDB.get_by_video_id(v["video_id"]):
+            if JobDB.get_by_video_id(v["video_id"], "usr_admin"):
                 continue
-            JobDB.insert(v["video_id"], v["url"], v["title"], sub.get("channel_name", ""))
+            JobDB.insert(v["video_id"], v["url"], "usr_admin", v["title"], sub.get("channel_name", ""))
             added += 1
             if added >= sub["max_per_check"]:
                 break

@@ -1,12 +1,42 @@
-"""BackgroundTasks worker。逐條處理，更新 stage，調用 yt_review.py pipeline。"""
+"""BackgroundTasks worker。v2: Sentry + 片長限制 + 額度扣除 + error log。
+
+保留 v1 修復：import yt_review.process_video()（唔用 subprocess，避免 PATH/flag 問題）。
+"""
 import asyncio
 import json
 import os
+import traceback
+from datetime import datetime
 from typing import List
-from database import JobDB
+from database import JobDB, QuotaDB, ErrorLogDB
 from r2_uploader import upload_file
 from telegram import notify_done, notify_error
 from rate_limiter import record_failure, record_success
+from config import SENTRY_DSN, MAX_VIDEO_DURATION_MIN
+
+# Sentry 初始化（如果配置咗）
+if SENTRY_DSN:
+    import sentry_sdk
+    sentry_sdk.init(dsn=SENTRY_DSN, traces_sample_rate=0.1)
+
+# yt-dlp 實際喺 hermes venv（systemd 自建 venv 冇），補返 PATH
+_YTDLP_PATH = "/home/ubuntu/.hermes/hermes-agent/venv/bin"
+
+
+async def _check_video_duration(url: str) -> float:
+    """用 yt-dlp 檢查片長，超過限制就 skip（慳 grok quota）。"""
+    env = dict(os.environ, PATH=f"{_YTDLP_PATH}:" + os.environ.get("PATH", ""))
+    proc = await asyncio.create_subprocess_exec(
+        "yt-dlp", "--print", "%(duration)s", "--no-warnings", url,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env,
+    )
+    stdout, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        return 0
+    try:
+        return float(stdout.decode().strip())
+    except ValueError:
+        return 0
 
 
 async def _run_pipeline(video_id: str, url: str, job_id: int) -> dict:
@@ -48,23 +78,30 @@ async def process_job(job_id: int):
 
     video_id = job["video_id"]
     url = job["url"]
+    user_id = job["user_id"]
+    is_public = job.get("is_public", 0) or 0
 
     try:
+        # 片長檢查（喺下載前，慳 grok quota）
+        JobDB.update_status(job_id, "processing", stage="duration-check")
+        await _broadcast(job_id, "processing", "duration-check")
+        duration_sec = await _check_video_duration(url)
+        if duration_sec > MAX_VIDEO_DURATION_MIN * 60:
+            raise RuntimeError(
+                f"Video too long: {duration_sec/60:.1f}min > {MAX_VIDEO_DURATION_MIN}min limit"
+            )
+        # ETA 估算：有字幕 ~2min，冇字幕按 whisper 速度 (~0.5x 實時) 加 grok
+        # 冇字幕: duration/60 * 2.5min + 2min 固定; 有字幕: 3min 固定
+        from datetime import timedelta
+        est_min = 3 + (duration_sec / 60) * 2.5
+        eta = datetime.utcnow() + timedelta(minutes=est_min)
+        JobDB.set_eta(job_id, eta.isoformat())
+        await _broadcast(job_id, "processing", "duration-check")
+
         JobDB.update_status(job_id, "processing", stage="yt-dlp")
         await _broadcast(job_id, "processing", "yt-dlp")
 
         result = await _run_pipeline(video_id, url, job_id)
-
-        JobDB.update_status(job_id, "processing", stage="whisper")
-        await _broadcast(job_id, "processing", "whisper")
-        await asyncio.sleep(0.1)
-
-        JobDB.update_status(job_id, "processing", stage="grok")
-        await _broadcast(job_id, "processing", "grok")
-        await asyncio.sleep(0.1)
-
-        JobDB.update_status(job_id, "processing", stage="frames")
-        await _broadcast(job_id, "processing", "frames")
 
         JobDB.update_status(job_id, "processing", stage="r2")
         await _broadcast(job_id, "processing", "r2")
@@ -78,17 +115,31 @@ async def process_job(job_id: int):
             summary_md=result.get("summary_md", ""),
             r2_thumb=thumb_url,
             r2_images=frame_urls,
+            is_public=is_public,
         )
         JobDB.update_status(job_id, "done", stage="")
         await _broadcast(job_id, "done", "")
+
+        # 扣除額度（只喺成功時）
+        QuotaDB.increment(user_id)
 
         record_success()
         notify_done(result.get("title", ""), url, result.get("summary", ""), thumb_url)
 
     except Exception as e:
         error_str = str(e)
+        tb = traceback.format_exc()
         JobDB.update_status(job_id, "error", stage="", error_msg=error_str)
         await _broadcast(job_id, "error", error_str)
+
+        # 寫入 error log（自製，唔使 Sentry 都有記錄）
+        ErrorLogDB.add(job_id, user_id, video_id, error_str, tb[-2000:])
+
+        # Sentry 上報（如果配置咗）
+        if SENTRY_DSN:
+            import sentry_sdk
+            sentry_sdk.capture_exception(e)
+
         record_failure()
         notify_error(job.get("title") or url, url, error_str)
 

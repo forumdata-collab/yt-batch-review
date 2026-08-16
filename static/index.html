@@ -16,9 +16,13 @@
     body { font-family: var(--font); background: var(--bg); color: var(--text); line-height: 1.5; padding: 20px; }
     .container { max-width: 900px; margin: 0 auto; }
     header { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 20px; flex-wrap: wrap; gap: 8px; }
-    header h1 { font-size: 20px; font-weight: 600; }
+    header h1 { font-size: 20px; font-weight: 600; cursor: pointer; }
     .stats { display: flex; gap: 16px; font-size: 13px; color: var(--text-secondary); }
     .stats b { color: var(--text); font-weight: 500; }
+    .nav { display: flex; gap: 8px; margin-bottom: 16px; }
+    .nav-btn { padding: 6px 14px; border-radius: var(--radius-sm); font-size: 13px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--text-secondary); cursor: pointer; transition: all .15s; }
+    .nav-btn.active { background: var(--text); color: var(--bg); border-color: var(--text); }
     .panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; margin-bottom: 16px; }
     .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
     @media (max-width: 640px) { .grid-2 { grid-template-columns: 1fr; } }
@@ -39,6 +43,14 @@
     .btn:hover { opacity: .8; }
     .btn-sec { background: var(--surface-raised); color: var(--text); border: 1px solid var(--border); }
     .btn-sm { padding: 6px 12px; font-size: 12px; }
+    .toggle { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-secondary); }
+    .toggle input[type="checkbox"] { accent-color: var(--text); }
+    .quota-bar { display: flex; align-items: center; gap: 10px; padding: 8px 12px; background: var(--surface);
+      border: 1px solid var(--border); border-radius: var(--radius); margin-bottom: 16px; font-size: 12px; }
+    .quota-bar .bar { flex: 1; height: 4px; background: var(--bg); border-radius: 2px; overflow: hidden; }
+    .quota-bar .bar-fill { height: 100%; background: var(--accent); border-radius: 2px; transition: width .3s; }
+    .quota-bar .bar-fill.warn { background: var(--warn); }
+    .quota-bar .bar-fill.danger { background: var(--danger); }
     .queue-bar {
       display: flex; align-items: center; gap: 10px; padding: 10px 14px;
       background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
@@ -99,12 +111,18 @@
     .spinner { display: inline-block; width: 12px; height: 12px; border: 2px solid var(--border);
       border-top-color: var(--text); border-radius: 50%; animation: spin 1s linear infinite; }
     @keyframes spin { to { transform: rotate(360deg); } }
+    .admin-panel { display: none; background: var(--surface); border: 1px solid var(--warn); border-radius: var(--radius); padding: 12px; margin-bottom: 16px; }
+    .admin-panel.show { display: block; }
+    .admin-input { background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm);
+      padding: 6px 10px; color: var(--text); font-size: 12px; width: 200px; }
+    .page { display: none; }
+    .page.active { display: block; }
   </style>
 </head>
 <body>
   <div class="container">
     <header>
-      <h1>yt batch review</h1>
+      <h1 onclick="goPage('home')">yt batch review</h1>
       <div class="stats">
         <span>queue <b id="stat-queue">0</b></span>
         <span>done <b id="stat-done">0</b></span>
@@ -112,50 +130,86 @@
       </div>
     </header>
 
-    <div class="panel">
-      <div class="grid-2">
-        <div class="field">
-          <label>batch urls (one per line)</label>
-          <textarea id="batch-urls" placeholder="https://youtube.com/watch?v=...&#10;https://youtube.com/watch?v=..."></textarea>
-          <div class="field-row">
-            <button class="btn" onclick="submitBatch()">add to queue</button>
-            <span id="batch-status" style="font-size:12px;color:var(--text-tertiary);"></span>
+    <div class="nav">
+      <button class="nav-btn active" data-page="home" onclick="goPage('home')">my jobs</button>
+      <button class="nav-btn" data-page="explore" onclick="goPage('explore')">explore</button>
+    </div>
+
+    <!-- Quota -->
+    <div class="quota-bar" id="quota-bar">
+      <span>quota</span>
+      <div class="bar"><div class="bar-fill" id="quota-fill" style="width:0%"></div></div>
+      <span id="quota-text">0/30</span>
+    </div>
+
+    <!-- HOME PAGE -->
+    <div class="page active" id="page-home">
+      <div class="panel">
+        <div class="grid-2">
+          <div class="field">
+            <label>batch urls (one per line)</label>
+            <textarea id="batch-urls" placeholder="https://youtube.com/watch?v=...&#10;https://youtube.com/watch?v=..."></textarea>
+            <div class="field-row">
+              <button class="btn" onclick="submitBatch()">add to queue</button>
+              <label class="toggle"><input type="checkbox" id="batch-public" checked> public</label>
+              <span id="batch-status" style="font-size:12px;color:var(--text-tertiary);"></span>
+            </div>
           </div>
-        </div>
-        <div class="field">
-          <label>channel url</label>
-          <input type="text" id="channel-url" placeholder="https://youtube.com/@channel" />
-          <div class="field-row">
-            <label style="margin:0;font-size:12px;color:var(--text-secondary);">fetch last</label>
-            <input type="number" id="channel-count" value="10" min="1" max="50" />
-            <label style="margin:0;font-size:12px;color:var(--text-secondary);">videos</label>
-            <button class="btn btn-sec" onclick="submitChannel()">add to queue</button>
+          <div class="field">
+            <label>channel url</label>
+            <input type="text" id="channel-url" placeholder="https://youtube.com/@channel" />
+            <div class="field-row">
+              <label style="margin:0;font-size:12px;color:var(--text-secondary);">fetch last</label>
+              <input type="number" id="channel-count" value="10" min="1" max="50" />
+              <label style="margin:0;font-size:12px;color:var(--text-secondary);">videos</label>
+              <label class="toggle"><input type="checkbox" id="channel-public" checked> public</label>
+              <button class="btn btn-sec" onclick="submitChannel()">add to queue</button>
+            </div>
           </div>
         </div>
       </div>
+
+      <div class="queue-bar" id="queue-bar">
+        <span class="dot dot-queue" id="queue-dot"></span>
+        <span style="font-weight:500;" id="queue-text">idle</span>
+        <span style="color:var(--text-secondary);" id="queue-detail"></span>
+        <span class="stage" id="queue-stage"></span>
+      </div>
+
+      <div class="search-row">
+        <input type="text" id="search-input" placeholder="search title, summary, channel..." oninput="debounceRender()" />
+        <div class="chip active" data-filter="all" onclick="setFilter(this)">all</div>
+        <div class="chip" data-filter="done" onclick="setFilter(this)">done</div>
+        <div class="chip" data-filter="queued" onclick="setFilter(this)">queue</div>
+        <div class="chip" data-filter="processing" onclick="setFilter(this)">processing</div>
+        <div class="chip" data-filter="error" onclick="setFilter(this)">error</div>
+      </div>
+
+      <div class="result-list" id="result-list">
+        <div class="empty">loading...</div>
+      </div>
     </div>
 
-    <div class="queue-bar" id="queue-bar">
-      <span class="dot dot-queue" id="queue-dot"></span>
-      <span style="font-weight:500;" id="queue-text">idle</span>
-      <span style="color:var(--text-secondary);" id="queue-detail"></span>
-      <span class="stage" id="queue-stage"></span>
+    <!-- EXPLORE PAGE -->
+    <div class="page" id="page-explore">
+      <div class="search-row">
+        <input type="text" id="explore-search" placeholder="search public analyses..." oninput="debounceExplore()" />
+      </div>
+      <div class="result-list" id="explore-list">
+        <div class="empty">loading public content...</div>
+      </div>
     </div>
 
-    <div class="search-row">
-      <input type="text" id="search-input" placeholder="search title, summary, channel..." oninput="debounceRender()" />
-      <div class="chip active" data-filter="all" onclick="setFilter(this)">all</div>
-      <div class="chip" data-filter="done" onclick="setFilter(this)">done</div>
-      <div class="chip" data-filter="queued" onclick="setFilter(this)">queue</div>
-      <div class="chip" data-filter="processing" onclick="setFilter(this)">processing</div>
-      <div class="chip" data-filter="error" onclick="setFilter(this)">error</div>
-    </div>
+    <div class="footer">sse live update &bull; r2 image storage &bull; cookie auth &bull; free tier</div>
+  </div>
 
-    <div class="result-list" id="result-list">
-      <div class="empty">loading...</div>
+  <!-- Detail Modal -->
+  <div id="detail-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:200;align-items:center;justify-content:center;padding:20px;" onclick="if(event.target===this)closeDetail()">
+    <div style="background:var(--surface);border:1px solid var(--border);border-radius:14px;max-width:760px;width:100%;max-height:85vh;overflow-y:auto;padding:20px;position:relative;">
+      <button onclick="closeDetail()" style="position:sticky;top:0;float:right;width:30px;height:30px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);cursor:pointer;font-size:14px;">&#10005;</button>
+      <h2 id="modal-title" style="font-size:17px;font-weight:600;margin-bottom:10px;padding-right:36px;"></h2>
+      <div id="modal-body"></div>
     </div>
-
-    <div class="footer">sse live update &bull; r2 image storage &bull; sqlite backend</div>
   </div>
 
   <div class="toast" id="toast"></div>

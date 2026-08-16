@@ -6,6 +6,9 @@ HOST = os.getenv("YTB_HOST", "0.0.0.0")
 PORT = int(os.getenv("YTB_PORT", "8023"))
 DB_PATH = os.getenv("YTB_DB", "./jobs.db")
 
+# ── Admin ──
+ADMIN_SECRET = os.getenv("YTB_ADMIN_SECRET", "")
+
 # ── R2 (reuse 現有 .env: R2_ACCOUNT_ID/R2_ACCESS_KEY_ID/R2_SECRET_ACCESS_KEY) ──
 import os as _os
 R2_ACCOUNT_ID = _os.getenv("R2_ACCOUNT_ID", "")
@@ -27,6 +30,13 @@ RATE_LIMIT_PER_HOUR = int(os.getenv("YTB_RATE_HOUR", "50"))
 QUEUE_MAX_SIZE = int(os.getenv("YTB_QUEUE_MAX", "100"))
 CIRCUIT_FAIL_THRESHOLD = int(os.getenv("YTB_CIRCUIT_THRESHOLD", "3"))
 CIRCUIT_COOLDOWN_SEC = int(os.getenv("YTB_CIRCUIT_COOLDOWN", "1800"))
+
+# ── 額度 ──
+MONTHLY_QUOTA = int(os.getenv("YTB_MONTHLY_QUOTA", "5"))
+MAX_VIDEO_DURATION_MIN = int(os.getenv("YTB_MAX_DURATION", "30"))
+
+# ── 報錯 ──
+SENTRY_DSN = os.getenv("SENTRY_DSN", "")
 
 # ── 排程 ──
 SCHEDULER_ENABLED = os.getenv("YTB_SCHEDULER", "true").lower() == "true"
