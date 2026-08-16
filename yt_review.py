@@ -58,7 +58,7 @@ def yt_transcript(url, workdir):
         return None  # Bilibili 短鏈/長鏈字幕欄位多數空
     out = os.path.join(workdir, "subs")
     cmd, env = _yt_cmd(url)
-    cmd += ["--skip-download", "--write-subs", "--sub-langs", "all",
+    cmd += ["--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", "all",
             "--sub-format", "srt", "--output", out]
     r = _yt_run(cmd, env, timeout=180)
     srt = out + ".zh-HK.srt"

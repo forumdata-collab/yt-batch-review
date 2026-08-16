@@ -232,7 +232,7 @@ async def submit_channel(
         else:
             skipped += 1
 
-    response = JSONResponse({"added": added, "skipped": skipped, "channel": playlist_title})
+    response = JSONResponse({"added": added, "skipped": skipped, "channel": playlist_title or "playlist"})
     _set_user_cookie(response, uid)
     return response
 
