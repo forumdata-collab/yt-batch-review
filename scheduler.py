@@ -17,29 +17,9 @@ def get_scheduler() -> AsyncIOScheduler:
 
 
 async def _fetch_channel_videos(channel_url: str, max_items: int = 5) -> list:
-    cmd = [
-        "yt-dlp", "--flat-playlist", "--playlist-end", str(max_items),
-        "--dump-single-json", "--no-warnings", channel_url,
-    ]
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-    )
-    stdout, stderr = await proc.communicate()
-    if proc.returncode != 0:
-        return []
-    try:
-        data = json.loads(stdout.decode())
-        entries = data.get("entries", [])
-        return [
-            {
-                "video_id": e.get("id"),
-                "url": e.get("url") or f"https://youtube.com/watch?v={e.get('id')}",
-                "title": e.get("title", ""),
-            }
-            for e in entries if e.get("id")
-        ]
-    except Exception:
-        return []
+    from worker import flat_playlist
+    entries, _ = await flat_playlist(channel_url, max_items)
+    return entries
 
 
 async def check_all_subscriptions():

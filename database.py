@@ -240,15 +240,6 @@ class JobDB:
             conn.commit()
             return cur.rowcount > 0
 
-    @staticmethod
-    def recent_errors(limit: int = 10) -> List[Dict]:
-        with get_conn() as conn:
-            rows = conn.execute(
-                "SELECT * FROM jobs WHERE status='error' ORDER BY updated_at DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-            return [dict(r) for r in rows]
-
 
 class QuotaDB:
     @staticmethod

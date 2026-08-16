@@ -32,11 +32,14 @@ CIRCUIT_FAIL_THRESHOLD = int(os.getenv("YTB_CIRCUIT_THRESHOLD", "3"))
 CIRCUIT_COOLDOWN_SEC = int(os.getenv("YTB_CIRCUIT_COOLDOWN", "1800"))
 
 # ── 額度 ──
-MONTHLY_QUOTA = int(os.getenv("YTB_MONTHLY_QUOTA", "5"))
+MONTHLY_QUOTA = int(os.getenv("YTB_MONTHLY_QUOTA", "30"))
 MAX_VIDEO_DURATION_MIN = int(os.getenv("YTB_MAX_DURATION", "30"))
 
 # ── 報錯 ──
 SENTRY_DSN = os.getenv("SENTRY_DSN", "")
+
+# ── 公海刪除密碼（唔設 = 停用刪除功能）──
+EXPLORE_DELETE_PASSWORD = os.getenv("YTB_EXPLORE_PASSWORD", "")
 
 # ── 排程 ──
 SCHEDULER_ENABLED = os.getenv("YTB_SCHEDULER", "true").lower() == "true"

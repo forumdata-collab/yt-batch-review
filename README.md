@@ -10,7 +10,7 @@
                 ┌──────────┬──────────┴──────────┐
                 ▼          ▼                     ▼
              SQLite    R2 (圖片)          yt_review.py pipeline
-             (jobs.db) (public URL)   (yt-dlp → whisper → grok → 抽幀)
+             (jobs.db) (public URL)   (yt-dlp → 字幕/Gemini → grok → 抽幀)
 ```
 
 - **唔並行**：BackgroundTasks 逐條處理，保護 grok pool 限額
@@ -21,7 +21,7 @@
 
 `yt_review.py process_video()`：
 1. yt-dlp 攞 metadata + 字幕（有字幕直接跳過轉錄）
-2. 冇字幕 → faster-whisper (small, int8) 本地轉錄
+2. 冇字幕 → Gemini ASR 轉錄（本地 whisper 已移除：太食 CPU）
 3. grok-pool (:8001) 深度中文摘要（markdown，段落式）
 4. 抽 5 幀 → 上傳 R2 (`r2img.<domain>` public URL)
 
@@ -66,3 +66,13 @@ systemd：`/etc/systemd/system/yt-batch-review.service`（見 deploy/ 或 spec�
 ## 環境變數
 
 見 `config.py` — R2 用 Cloudflare 命名（`R2_ACCOUNT_ID`/`R2_ACCESS_KEY_ID`/`R2_SECRET_ACCESS_KEY`），TG 用 `TELEGRAM_BOT_TOKEN`/`TELEGRAM_HOME_CHANNEL`。
+
+| 變數 | 預設 | 說明 |
+|------|------|------|
+| `YTB_RATE_MIN` / `YTB_RATE_HOUR` | 10 / 50 | IP rate limit |
+| `YTB_QUEUE_MAX` | 100 | 隊列上限 |
+| `YTB_CIRCUIT_THRESHOLD` / `YTB_CIRCUIT_COOLDOWN` | 3 / 1800 | 熔斷（連續 N 個失敗暫停 submit 半小時） |
+| `YTB_MONTHLY_QUOTA` | 30 | 每用戶每月額度 |
+| `YTB_MAX_DURATION` | 30 | 片長上限（分鐘） |
+| `YTB_EXPLORE_PASSWORD` | （空=停用） | 公海刪除密碼，唔設則刪除功能停用 |
+| `YTB_SCHEDULER` / `YTB_SCHED_INTERVAL` | true / 6 | 頻道訂閱排程 |

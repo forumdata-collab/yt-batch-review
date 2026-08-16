@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """yt_review.py — 一條 command 由 YouTube URL 出深度摘要網頁 (文字 + 截圖)。
 
-流程: yt-dlp (transcript/audio) → whisper 轉錄 (冇字幕時) → grok-pool 深度摘要 → 抽幀 → HTML。
+流程: yt-dlp (transcript/audio) → grok-pool 深度摘要 → 抽幀 → HTML。
 用法: python3 yt_review.py <URL> [--out DIR] [--model grok-4.3] [--frames N]
-依賴: yt-dlp (venv), faster-whisper, ffmpeg, grok-pool :8001, cookies.txt (datacenter IP 用)。
+依賴: yt-dlp (venv), ffmpeg, grok-pool :8001, cookies.txt (datacenter IP 用)。
 """
 import argparse, base64, html, json, os, re, subprocess, sys, tempfile, time
 
@@ -11,30 +11,61 @@ CK = os.path.expanduser("~/.hermes/skills/youtube-music-downloader/cookies.txt")
 GROK_KEY = "/home/ubuntu/grok-pool/.client-key"
 GROK_URL = "http://127.0.0.1:8001/v1/chat/completions"
 
+# ponytail: simple URL extraction, not a full URL validator
+_URL_RE = re.compile(r"https?://[^\s\"'<>]+")
+
+
+def _extract_url(text: str) -> str:
+    """從可能含中文前綴的字串提取第一個 http(s) URL。"""
+    m = _URL_RE.search(text)
+    return m.group(0) if m else text
+
+
+def _yt_env() -> dict:
+    return dict(os.environ, PATH=os.path.expanduser("~/.deno/bin") + ":" + os.environ.get("PATH", ""))
+
+
+def _yt_cmd(url: str) -> tuple[list[str], dict]:
+    return ["yt-dlp", "--cookies", CK, "--remote-components", "ejs:github", url], _yt_env()
+
+
+# ponytail: 2s/4s/8s backoff, add jitter if 429 persists
+def _yt_run(cmd: list[str], env: dict, timeout: int = 120) -> subprocess.CompletedProcess:
+    for attempt, delay in enumerate([0, 2, 4, 8], 1):
+        if delay:
+            time.sleep(delay)
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
+        if r.returncode != 0 and "429" in r.stderr and attempt < 4:
+            print(f"      ⚠️ yt-dlp 429 (attempt {attempt}), retry in {delay}s")
+            continue
+        return r
+    return r  # last attempt, let caller handle error
+
 # ---------- 1. yt-dlp: 攞 metadata + transcript ----------
 def yt_meta(url):
-    env = dict(os.environ, PATH=os.path.expanduser("~/.deno/bin") + ":" + os.environ.get("PATH", ""))
-    cmd = ["yt-dlp", "--cookies", CK, "--remote-components", "ejs:github",
-           "--skip-download", "--print", "%(title)s", "--print", "%(duration)s",
-           "--print", "%(uploader)s", "--print", "%(id)s", url]
-    r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=120)
+    url = _extract_url(url)  # belt-and-suspenders: yt-dlp 要純 URL
+    cmd, env = _yt_cmd(url)
+    cmd += ["--skip-download", "--print", "%(title)s", "--print", "%(duration)s",
+            "--print", "%(uploader)s", "--print", "%(id)s"]
+    r = _yt_run(cmd, env, timeout=120)
     if r.returncode != 0:
-        sys.exit(f"yt-dlp meta failed: {r.stderr[-300:]}")
+        raise RuntimeError(f"yt-dlp meta failed: {r.stderr[-300:]}")
     lines = [l for l in r.stdout.splitlines() if l.strip()]
     return {"title": lines[0], "duration": int(lines[1]), "uploader": lines[2], "id": lines[3]}
 
 def yt_transcript(url, workdir):
-    env = dict(os.environ, PATH=os.path.expanduser("~/.deno/bin") + ":" + os.environ.get("PATH", ""))
+    if any(x in url for x in ['bilibili', 'b23.tv']):
+        return None  # Bilibili 短鏈/長鏈字幕欄位多數空
     out = os.path.join(workdir, "subs")
-    cmd = ["yt-dlp", "--cookies", CK, "--remote-components", "ejs:github",
-           "--skip-download", "--write-subs", "--sub-langs", "zh-HK,zh-CN,zh-Hant,zh-TW,zh,en",
-           "--sub-format", "srt", "--output", out, url]
-    r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=180)
+    cmd, env = _yt_cmd(url)
+    cmd += ["--skip-download", "--write-subs", "--sub-langs", "all",
+            "--sub-format", "srt", "--output", out]
+    r = _yt_run(cmd, env, timeout=180)
     srt = out + ".zh-HK.srt"
     for ext in [".zh-HK.srt", ".zh-CN.srt", ".zh-Hant.srt", ".zh-TW.srt", ".zh.srt", ".en.srt"]:
         if os.path.exists(out + ext):
             return parse_srt(out + ext)
-    return None  # 冇字幕 → 要 whisper
+    return None  # 冇字幕
 
 def parse_srt(path):
     txt = open(path, encoding="utf-8", errors="ignore").read()
@@ -56,11 +87,11 @@ def parse_srt(path):
         segs.append({"start": t, "text": text})
     return segs
 
-# ---------- 2. 轉錄: Gemini ASR (免費, 秒級) → Whisper (fallback) ----------
+# ---------- 2. 轉錄: Gemini ASR (免費, 秒級) ----------
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 
 def _transcribe_gemini(audio_path, language="zh"):
-    """Gemini 音訊轉錄（免費 tier）。失敗/冇 key 就 None 俾 caller 落 Whisper。"""
+    """Gemini 音訊轉錄（免費 tier）。失敗/冇 key 就 None。"""
     if not GEMINI_API_KEY:
         return None
     try:
@@ -86,7 +117,7 @@ def _transcribe_gemini(audio_path, language="zh"):
         step = total_ms / len(sentences)
         return [{"start": int(i * step / 1000), "text": s + "。"} for i, s in enumerate(sentences)]
     except Exception as e:
-        print(f"      ⚠️ Gemini 轉錄失敗 ({type(e).__name__}: {str(e)[:80]}), 落 Whisper")
+        print(f"      ⚠️ Gemini 轉錄失敗 ({type(e).__name__}: {str(e)[:80]}), 跳過轉錄")
         return None
 
 def _audio_duration_ms(path):
@@ -98,25 +129,21 @@ def _audio_duration_ms(path):
         return 0
 
 def transcribe_audio(url, workdir):
-    env = dict(os.environ, PATH=os.path.expanduser("~/.deno/bin") + ":" + os.environ.get("PATH", ""))
     audio = os.path.join(workdir, "audio.m4a")
-    r = subprocess.run(["yt-dlp", "--cookies", CK, "--remote-components", "ejs:github",
-                        "-f", "bestaudio[ext=m4a]/bestaudio", "-o", audio, url],
-                       capture_output=True, text=True, env=env, timeout=300)
+    cmd, env = _yt_cmd(url)
+    cmd += ["-f", "bestaudio[ext=m4a]/bestaudio", "-o", audio]
+    r = _yt_run(cmd, env, timeout=300)
     if r.returncode != 0 or not os.path.exists(audio):
-        sys.exit(f"audio download failed: {r.stderr[-200:]}")
+        raise RuntimeError(f"audio download failed: {r.stderr[-200:]}")
     # 1) 先試 Gemini ASR（免費、快）
     segs = _transcribe_gemini(audio)
     if segs:
         return segs
-    # 2) Gemini 冇 → Whisper 本地
-    from faster_whisper import WhisperModel
-    model = WhisperModel("small", device="cpu", compute_type="int8")
-    segs, _ = model.transcribe(audio, language="zh", vad_filter=True)
-    return [{"start": round(s.start), "text": s.text.strip()} for s in segs]
+    # 2) Gemini 冇 → 冇轉錄（whisper 已移除：太食 CPU）
+    return []
 
 # ---------- 3. grok-pool 深度摘要 (一般化 prompt) ----------
-SUMMARY_TMPL = """你係專業影片內容撰稿人。以下係一條影片嘅語音轉錄 (Whisper/字幕, 可能有少量誤差, 用常識修正)。影片類型不限 (評測/教學/訪談/紀錄/新聞等), 請根據實際內容寫一份**詳細、深度**嘅中文摘要, 目標係畀冇睇片嘅人完全理解。
+SUMMARY_TMPL = """你係專業影片內容撰稿人。以下係一條影片嘅語音轉錄 (字幕/Gemini 轉錄, 可能有少量誤差, 用常識修正)。影片類型不限 (評測/教學/訪談/紀錄/新聞等), 請根據實際內容寫一份**詳細、深度**嘅中文摘要, 目標係畀冇睇片嘅人完全理解。
 
 影片資料: 標題「{title}」· 上傳者「{uploader}」· 長度 {duration} 秒
 
@@ -138,25 +165,57 @@ SUMMARY_TMPL = """你係專業影片內容撰稿人。以下係一條影片嘅�
 - 唔好發明轉錄冇嘅內容; 轉錄明顯斷裂處可標注「(轉錄不完整)」
 
 轉錄全文:
-{transcript}"""
+{transcript_block}"""
 
-def summarize(title, uploader, duration, transcript, model):
+KIMI_URL = "http://127.0.0.1:8006/v1/chat/completions"
+KIMI_KEY = "sk-kimi2api"
+TEAMO_URL = "https://api.teamorouter.com/v1/chat/completions"
+TEAMO_KEY = "sk-teamo-3b1011566cb4254399f7de18e64743c8a6c30fdddb4f67a8"
+TEAMO_MODEL = "deepseek-v4-flash"
+TEAMO2_KEY = "sk-teamo-b18f661dbcf60b2a1a77b52b56cc67773c9942e58dfe24e1"
+TEAMO2_MODEL = "deepseek-flash-free"
+
+def _call_llm(url, key, model, prompt):
     import urllib.request
-    prompt = SUMMARY_TMPL.format(title=title, uploader=uploader, duration=duration,
-                                 transcript=transcript[:6000])
     body = json.dumps({"model": model,
                        "messages": [{"role": "user", "content": prompt}],
                        "max_tokens": 3000, "temperature": 0.3}).encode()
-    req = urllib.request.Request(GROK_URL, data=body,
+    req = urllib.request.Request(url, data=body,
                                  headers={"Content-Type": "application/json",
-                                          "Authorization": "Bearer " + open(GROK_KEY).read().strip()})
+                                          "Authorization": "Bearer " + key})
     with urllib.request.urlopen(req, timeout=300) as r:
         return json.load(r)["choices"][0]["message"]["content"]
 
+def summarize(title, uploader, duration, transcript, model):
+    if transcript and transcript.strip():
+        block = f"轉錄全文:\n{transcript[:6000]}"
+    else:
+        block = ("（本片冇字幕/轉錄。只根據「影片資料」同你對該主題嘅知識寫詳細中文摘要，"
+                 "開頭註明「（冇字幕，基於標題及背景知識推斷）」；絕對唔好向用戶索取轉錄或"
+                 "表示搵唔到資料。資料唔夠就寫特寫式導讀，涵蓋標題主題嘅背景、重點同影響。）")
+    prompt = SUMMARY_TMPL.format(title=title, uploader=uploader, duration=duration,
+                                 transcript_block=block)
+    providers = [
+        ("grok", GROK_URL, open(GROK_KEY).read().strip(), model),
+        ("kimi-k2.6", KIMI_URL, KIMI_KEY, "kimi-k2.6"),
+        ('teamo deepseek-v4-flash', TEAMO_URL, TEAMO_KEY, TEAMO_MODEL),
+                ('teamo2 deepseek-flash-free', TEAMO_URL, TEAMO2_KEY, TEAMO2_MODEL),
+    ]
+    for name, url, key, mdl in providers:
+        try:
+            return _call_llm(url, key, mdl, prompt)
+        except Exception as e:
+            print(f"      ⚠️ {name}: {type(e).__name__}, fallback next")
+    raise RuntimeError("All LLM providers failed")
+
 # ---------- 4. 抽幀 ----------
 def grab_frames(video, workdir, n=5):
-    dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                                "-of", "csv=p=0", video], capture_output=True, text=True).stdout.strip())
+    try:
+        dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                    "-of", "csv=p=0", video], capture_output=True, text=True,
+                                   timeout=30).stdout.strip())
+    except (ValueError, OSError):
+        return []  # 抽唔到幀唔好搞到成個 job 失敗（摘要已經生成咗）
     shots = []
     for i in range(n):
         t = max(5, int(dur * (i + 0.5) / n))
@@ -213,6 +272,7 @@ figcaption{{font-size:.85rem;color:#777;margin-top:4px}}.meta{{color:#888;font-s
 # ---------- process_video() — library 入口 (worker.py 直接 import) ----------
 def process_video(url, workdir=None, model="grok-4.3", frames=5):
     """完整 pipeline，返回 dict。worker.py 直接 call 呢個，唔用 subprocess。"""
+    url = _extract_url(url)  # 去除可能嘅中文前綴
     workdir = workdir or tempfile.mkdtemp(prefix="yt_review_")
     os.makedirs(workdir, exist_ok=True)
 
@@ -228,11 +288,11 @@ def process_video(url, workdir=None, model="grok-4.3", frames=5):
     md = summarize(meta["title"], meta["uploader"], meta["duration"], transcript, model)
     open(os.path.join(workdir, "summary.md"), "w", encoding="utf-8").write(md)
 
-    env = dict(os.environ, PATH=os.path.expanduser("~/.deno/bin") + ":" + os.environ.get("PATH", ""))
+    env = _yt_env()
     vid = os.path.join(workdir, "vid.mp4")
-    r = subprocess.run(["yt-dlp", "--cookies", CK, "--remote-components", "ejs:github",
-                        "-f", "bestvideo[height<=720][ext=mp4]/bestvideo[height<=720]",
-                        "-o", vid, url], capture_output=True, text=True, env=env, timeout=300)
+    cmd, _ = _yt_cmd(url)
+    cmd += ["-f", "bestvideo[height<=720][ext=mp4]/bestvideo[height<=720]", "-o", vid]
+    r = _yt_run(cmd, env, timeout=300)
     shots = []
     if r.returncode == 0 and os.path.exists(vid):
         shots = grab_frames(vid, workdir, frames)

@@ -148,10 +148,16 @@ function cardHTML(job, showActions) {
   let actions = '';
   if (showActions) {
     if (job.status === 'queued') {
-      actions = `<button class="icon-btn" onclick="cancelJob(${job.id})" title="cancel">&#10005;</button>`;
+      actions = `
+        <button class="icon-btn" onclick="cancelJob(${job.id})" title="cancel">&#10005;</button>
+        <button class="icon-btn" onclick="deleteJob(${job.id})" title="delete">&#128465;</button>`;
     } else if (job.status === 'error') {
       actions = `
         <button class="icon-btn" onclick="retryJob(${job.id})" title="retry">&#8635;</button>
+        <button class="icon-btn" onclick="deleteJob(${job.id})" title="delete">&#128465;</button>`;
+    } else if (job.status === 'processing') {
+      actions = `
+        <button class="icon-btn" onclick="retryJob(${job.id})" title="重整">&#8635;</button>
         <button class="icon-btn" onclick="deleteJob(${job.id})" title="delete">&#128465;</button>`;
     } else if (job.status === 'done') {
       actions = `

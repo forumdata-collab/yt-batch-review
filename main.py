@@ -15,9 +15,9 @@ from fastapi.responses import StreamingResponse, FileResponse, JSONResponse, Res
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 
-from config import PORT, HOST, QUEUE_MAX_SIZE, ADMIN_SECRET, MONTHLY_QUOTA, SENTRY_DSN
+from config import PORT, HOST, QUEUE_MAX_SIZE, ADMIN_SECRET, MONTHLY_QUOTA, SENTRY_DSN, EXPLORE_DELETE_PASSWORD
 from database import init_db, JobDB, SubscriptionDB, QuotaDB, ErrorLogDB
-from worker import process_job, register_sse_queue, unregister_sse_queue
+from worker import process_job, register_sse_queue, unregister_sse_queue, flat_playlist
 from rate_limiter import check_rate_limit, check_quota, circuit_check, unpause_circuit
 from scheduler import start_scheduler, shutdown_scheduler
 
@@ -59,17 +59,30 @@ app.mount("/static", StaticFiles(directory="static"), name="static")
 
 # ── 輔助函數 ──
 def _extract_video_id(url: str) -> Optional[str]:
-    """統一解析手機/桌面/shorts/embed/live 格式（m. 前綴唔影響 v= regex）。"""
-    patterns = [
+    """統一解析 YouTube + Bilibili（短鏈/長鏈/BV 號）。"""
+    # YouTube
+    for p in [
         r"(?:v=|/)([0-9A-Za-z_-]{11})",
         r"youtu\.be/([0-9A-Za-z_-]{11})",
         r"youtube\.com/shorts/([0-9A-Za-z_-]{11})",
-    ]
-    for p in patterns:
+    ]:
         m = re.search(p, url)
-        if m:
-            return m.group(1)
+        if m: return m.group(1)
+    # Bilibili（BV 號或短鏈）
+    m = re.search(r"bilibili\.com/video/(BV[0-9A-Za-z]+)", url)
+    if m: return m.group(1)
+    m = re.search(r"b23\.tv/([0-9A-Za-z]+)", url)
+    if m: return m.group(1)  # 短鏈 ID（後續 yt-dlp 會跟隨）
     return None
+
+
+_MAX_PLAYLIST = 50  # ponytail: hard cap, raise if you trust the user
+
+
+async def _expand_playlist(url: str) -> list[str]:
+    """yt-dlp --flat-playlist, return up to {_MAX_PLAYLIST} video URLs."""
+    entries, _ = await flat_playlist(url, _MAX_PLAYLIST)
+    return [e["url"] for e in entries]
 
 
 def _get_client_ip(request: Request) -> str:
@@ -146,12 +159,27 @@ async def submit_batch(
 
     added = 0
     skipped = 0
+    resolved_urls: list[str] = []
     for url in urls:
         url = url.strip()
         if not url:
             continue
         vid = _extract_video_id(url)
+        if vid:
+            resolved_urls.append(url)
+        elif "list=" in url or "/playlist" in url:
+            expanded = await _expand_playlist(url)
+            if expanded:
+                resolved_urls.extend(expanded)
+            else:
+                skipped += 1
+        else:
+            skipped += 1
+
+    for url in resolved_urls:
+        vid = _extract_video_id(url)
         if not vid:
+            skipped += 1
             continue
         job_id = JobDB.insert(vid, url, uid, is_public=is_public)
         if job_id:
@@ -192,39 +220,19 @@ async def submit_channel(
     if not channel_url:
         raise HTTPException(status_code=400, detail="No channel URL")
 
-    cmd = [
-        "yt-dlp", "--flat-playlist", "--playlist-end", str(max_items),
-        "--dump-single-json", "--no-warnings", channel_url,
-    ]
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-    )
-    stdout, stderr = await proc.communicate()
-    if proc.returncode != 0:
-        raise HTTPException(status_code=400, detail=f"yt-dlp failed: {stderr.decode()[:200]}")
-
-    try:
-        playlist = json.loads(stdout.decode())
-        entries = playlist.get("entries", [])
-    except Exception:
-        raise HTTPException(status_code=400, detail="Failed to parse playlist")
+    entries, playlist_title = await flat_playlist(channel_url, max_items)
 
     added = 0
     skipped = 0
-    for entry in entries:
-        vid = entry.get("id")
-        url = entry.get("url") or f"https://youtube.com/watch?v={vid}"
-        title = entry.get("title", "")
-        if not vid:
-            continue
-        job_id = JobDB.insert(vid, url, uid, title, is_public=is_public)
+    for e in entries:
+        job_id = JobDB.insert(e["video_id"], e["url"], uid, e["title"], is_public=is_public)
         if job_id:
             added += 1
             background.add_task(process_job, job_id)
         else:
             skipped += 1
 
-    response = JSONResponse({"added": added, "skipped": skipped, "channel": playlist.get("title", "")})
+    response = JSONResponse({"added": added, "skipped": skipped, "channel": playlist_title})
     _set_user_cookie(response, uid)
     return response
 
@@ -262,13 +270,11 @@ async def explore(search: str = "", limit: int = 50, offset: int = 0):
     return {"jobs": jobs}
 
 
-# ── API：公海刪除（需要密碼）──
-EXPLORE_DELETE_PASSWORD = "1234"
-
+# ── API：公海刪除（需要密碼，config 可設）──
 @app.delete("/api/explore/{job_id}")
 async def explore_delete(job_id: int, password: str = ""):
-    if password != EXPLORE_DELETE_PASSWORD:
-        raise HTTPException(status_code=403, detail="Wrong password")
+    if not EXPLORE_DELETE_PASSWORD or password != EXPLORE_DELETE_PASSWORD:
+        raise HTTPException(status_code=403, detail="Delete disabled or wrong password")
     job = JobDB.get_by_id(job_id)
     if not job or not job.get("is_public"):
         raise HTTPException(status_code=404, detail="Public job not found")

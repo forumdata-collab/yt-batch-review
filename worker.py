@@ -24,13 +24,19 @@ _YTDLP_PATH = "/home/ubuntu/.hermes/hermes-agent/venv/bin"
 
 
 async def _check_video_duration(url: str) -> float:
-    """用 yt-dlp 檢查片長，超過限制就 skip（慳 grok quota）。"""
+    """用 yt-dlp 檢查片長，超過限制就 skip（慳 grok quota）。Bilibili/b23.tv 直接 return 0 避免 412 卡住。"""
+    if any(x in url for x in ['bilibili', 'b23.tv']):
+        return 0
     env = dict(os.environ, PATH=f"{_YTDLP_PATH}:" + os.environ.get("PATH", ""))
     proc = await asyncio.create_subprocess_exec(
         "yt-dlp", "--print", "%(duration)s", "--no-warnings", url,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env,
     )
-    stdout, stderr = await proc.communicate()
+    try:
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
+    except asyncio.TimeoutError:
+        proc.kill()
+        return 0  # yt-dlp hang（datacenter IP 常見）→ 唔好卡死 semaphore
     if proc.returncode != 0:
         return 0
     try:
@@ -39,13 +45,44 @@ async def _check_video_duration(url: str) -> float:
         return 0
 
 
+async def flat_playlist(url: str, max_items: int) -> tuple:
+    """yt-dlp --flat-playlist（共享 helper：main/scheduler/playlist 都係呢度）。
+    return (entries[{video_id,url,title}], playlist_title)。URL 標準化做絕對路徑。"""
+    cmd = ["yt-dlp", "--flat-playlist", "--playlist-end", str(max_items),
+           "--dump-single-json", "--no-warnings", url]
+    env = dict(os.environ, PATH=f"{_YTDLP_PATH}:" + os.environ.get("PATH", ""))
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env)
+    try:
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
+    except asyncio.TimeoutError:
+        proc.kill()
+        return [], ""
+    if proc.returncode != 0:
+        return [], ""
+    try:
+        data = json.loads(stdout.decode())
+    except Exception:
+        return [], ""
+    entries = []
+    for e in data.get("entries", []):
+        vid = e.get("id")
+        if not vid:
+            continue
+        u = e.get("url") or ""
+        if not u.startswith("http"):
+            u = f"https://youtube.com/watch?v={vid}"
+        entries.append({"video_id": vid, "url": u, "title": e.get("title") or ""})
+    return entries, data.get("title", "")
+
+
 async def _run_pipeline(video_id: str, url: str, job_id: int) -> dict:
     """方案 A：import yt_review.process_video()（同步，用 run_in_executor 唔阻 event loop）。"""
     import sys
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import yt_review
 
-    workdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tmp", video_id)
+    workdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tmp", f"{video_id}-{job_id}")
     os.makedirs(workdir, exist_ok=True)
 
     loop = asyncio.get_event_loop()
@@ -72,6 +109,11 @@ async def _upload_images(result: dict, video_id: str) -> tuple:
 
 
 async def process_job(job_id: int):
+    async with _worker_sem:
+        await _process_job_inner(job_id)
+
+
+async def _process_job_inner(job_id: int):
     job = JobDB.get_by_id(job_id)
     if not job or job["status"] != "queued":
         return
@@ -80,6 +122,7 @@ async def process_job(job_id: int):
     url = job["url"]
     user_id = job["user_id"]
     is_public = job.get("is_public", 0) or 0
+    workdir = None
 
     try:
         # 片長檢查（喺下載前，慳 grok quota）
@@ -90,10 +133,12 @@ async def process_job(job_id: int):
             raise RuntimeError(
                 f"Video too long: {duration_sec/60:.1f}min > {MAX_VIDEO_DURATION_MIN}min limit"
             )
-        # ETA 估算：有字幕 ~2min，冇字幕按 whisper 速度 (~0.5x 實時) 加 grok
-        # 冇字幕: duration/60 * 2.5min + 2min 固定; 有字幕: 3min 固定
+        # 額度扣除（喺 processing 開始就扣，防止狂 submit 燒 quota）
+        QuotaDB.increment(user_id)
+
+        # ETA 估算：有字幕 ~2min，冇字幕 Gemini ASR 秒級（whisper 已移除）
         from datetime import timedelta
-        est_min = 3 + (duration_sec / 60) * 2.5
+        est_min = 3
         eta = datetime.utcnow() + timedelta(minutes=est_min)
         JobDB.set_eta(job_id, eta.isoformat())
         await _broadcast(job_id, "processing", "duration-check")
@@ -120,9 +165,6 @@ async def process_job(job_id: int):
         JobDB.update_status(job_id, "done", stage="")
         await _broadcast(job_id, "done", "")
 
-        # 扣除額度（只喺成功時）
-        QuotaDB.increment(user_id)
-
         record_success()
         notify_done(result.get("title", ""), url, result.get("summary", ""), thumb_url)
 
@@ -142,6 +184,16 @@ async def process_job(job_id: int):
 
         record_failure()
         notify_error(job.get("title") or url, url, error_str)
+
+    finally:
+        # 清理 workdir（防止 /tmp 爆滿）
+        if workdir and os.path.exists(workdir):
+            import shutil
+            shutil.rmtree(workdir, ignore_errors=True)
+
+
+# ponytail: global semaphore, per-user semaphore if one user floods
+_worker_sem = asyncio.Semaphore(2)
 
 
 # ── SSE 廣播（由 main.py 注入）──
